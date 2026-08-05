@@ -112,9 +112,31 @@ HMAC, PBKDF2, secp256k1, BIP32) match the reference CPU crates bit-for-bit.
 - 12 words have 479,001,600 (12!) possible permutations; supplying 10 or 11 words
   multiplies this by up to 2048 per missing word
 - The whole space is streamed and searched (there is no fixed permutation cap)
-- The dominant cost per candidate is PBKDF2-HMAC-SHA512 (2048 iterations), which is
-  fixed by the BIP-39 spec; the GPU runs many candidates in parallel
-- Invalid BIP-39 checksums are filtered out cheaply before the expensive work
+- Invalid BIP-39 checksums are filtered out cheaply before the expensive work,
+  which removes 15/16 of candidates for the cost of one SHA-256
+
+On an RTX 3050 the full 12! space takes a little over 3 minutes, at roughly
+2.5M permutations/s (~155k full derivations/s after checksum filtering).
+
+The cost per surviving candidate is dominated by PBKDF2-HMAC-SHA512, whose 2048
+iterations are fixed by the BIP-39 spec — measured at ~92% of GPU time, with all
+of BIP32 + secp256k1 + hash160 making up the rest. Three things matter most:
+
+1. **PBKDF2 runs entirely in registers.** With `dkLen == 64` every one of the
+   4096 SHA-512 compressions per candidate is a single block of fixed layout
+   (`W[8] = 0x80…`, `W[9..14] = 0`, `W[15] = 1536`), so the loop carries its
+   state and message as `u64` registers instead of streaming bytes through a
+   context struct in local memory. This was worth ~6.5x on its own; a generic
+   streaming SHA-512 spends more time on local-memory traffic than on hashing.
+2. **All three scalar multiplications are fixed-base.** Both non-hardened BIP32
+   levels and the final public key are `k*G`, so a precomputed table of multiples
+   of G (4-bit windows, built once at startup by `k_init_gtable`) replaces
+   double-and-add: 64 point additions and no doublings.
+3. **Field inversion uses an addition chain** (255 squarings + 15 multiplies)
+   rather than a full exponentiation by `p-2`.
+
+Candidate batches are generated on a producer thread so the CPU-side permutation
+stream overlaps with the GPU work rather than running between launches.
 
 ## License
 

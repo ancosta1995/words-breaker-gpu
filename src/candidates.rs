@@ -8,7 +8,7 @@ use itertools::Itertools;
 
 /// Streams every candidate as 12 word indices: permutations of the `known`
 /// indices with `12 - known.len()` slots filled from `0..wordlist_len`.
-pub fn stream(known: Vec<u16>, wordlist_len: usize) -> impl Iterator<Item = [u16; 12]> {
+pub fn stream(known: Vec<u16>, wordlist_len: usize) -> impl Iterator<Item = [u16; 12]> + Send {
     let n = known.len();
     let missing = 12 - n;
     known

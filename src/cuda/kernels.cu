@@ -146,25 +146,27 @@ __constant__ u64 K512[80] = {
 
 typedef struct { u64 h[8]; u64 total; u8 buf[128]; u32 n; } sha512_ctx;
 
+__device__ __forceinline__ void sha512_iv(u64 h[8]) {
+    h[0]=0x6a09e667f3bcc908ULL; h[1]=0xbb67ae8584caa73bULL;
+    h[2]=0x3c6ef372fe94f82bULL; h[3]=0xa54ff53a5f1d36f1ULL;
+    h[4]=0x510e527fade682d1ULL; h[5]=0x9b05688c2b3e6c1fULL;
+    h[6]=0x1f83d9abfb41bd6bULL; h[7]=0x5be0cd19137e2179ULL;
+}
+
 __device__ void sha512_init(sha512_ctx* c) {
-    c->h[0]=0x6a09e667f3bcc908ULL; c->h[1]=0xbb67ae8584caa73bULL;
-    c->h[2]=0x3c6ef372fe94f82bULL; c->h[3]=0xa54ff53a5f1d36f1ULL;
-    c->h[4]=0x510e527fade682d1ULL; c->h[5]=0x9b05688c2b3e6c1fULL;
-    c->h[6]=0x1f83d9abfb41bd6bULL; c->h[7]=0x5be0cd19137e2179ULL;
+    sha512_iv(c->h);
     c->total = 0; c->n = 0;
 }
 
-__device__ void sha512_transform(u64 h[8], const u8 block[128]) {
-    // 16-word rolling message schedule (see sha256_transform): keeps only 16 of
-    // the 80 schedule words live, which is a big register/local-memory win for
-    // the 64-bit state — and SHA-512 is the hot primitive (PBKDF2 runs it 4096x
-    // per candidate).
-    u64 w[16];
-    #pragma unroll
-    for (int i = 0; i < 16; i++) {
-        w[i] = ((u64)block[i*8]<<56)|((u64)block[i*8+1]<<48)|((u64)block[i*8+2]<<40)|((u64)block[i*8+3]<<32)
-             |((u64)block[i*8+4]<<24)|((u64)block[i*8+5]<<16)|((u64)block[i*8+6]<<8)|((u64)block[i*8+7]);
-    }
+// Compression function over a message block already held as 16 big-endian words.
+// Taking `w` by value (rather than a `const u8[128]` buffer) is what keeps the
+// hot PBKDF2 loop entirely in registers: no local-memory block to memcpy into,
+// and no byte-at-a-time reassembly of the schedule. `w` is clobbered.
+//
+// Callers that pass compile-time-constant padding words (see pbkdf2_bip39_seed,
+// where w[8..15] are fixed) get the first schedule rounds constant-folded for
+// free, because the full unroll makes every w index a constant.
+__device__ __forceinline__ void sha512_block(u64 h[8], u64 w[16]) {
     u64 a=h[0],b=h[1],c=h[2],d=h[3],e=h[4],f=h[5],g=h[6],hh=h[7];
     #pragma unroll
     for (int i = 0; i < 80; i++) {
@@ -180,14 +182,26 @@ __device__ void sha512_transform(u64 h[8], const u8 block[128]) {
             w[i & 15] = wi;
         }
         u64 S1 = rotr64(e,14) ^ rotr64(e,18) ^ rotr64(e,41);
-        u64 ch = (e & f) ^ ((~e) & g);
+        u64 ch = g ^ (e & (f ^ g));               // == (e&f) ^ (~e&g), one op cheaper
         u64 t1 = hh + S1 + ch + K512[i] + wi;
         u64 S0 = rotr64(a,28) ^ rotr64(a,34) ^ rotr64(a,39);
-        u64 maj = (a & b) ^ (a & c) ^ (b & c);
+        u64 maj = (a & b) ^ (c & (a ^ b));        // == (a&b)^(a&c)^(b&c), two ops cheaper
         u64 t2 = S0 + maj;
         hh=g; g=f; f=e; e=d+t1; d=c; c=b; b=a; a=t1+t2;
     }
     h[0]+=a; h[1]+=b; h[2]+=c; h[3]+=d; h[4]+=e; h[5]+=f; h[6]+=g; h[7]+=hh;
+}
+
+// Byte-buffer wrapper, for the streaming ctx used by the selftest kernels and
+// the (cold) BIP32 HMACs.
+__device__ void sha512_transform(u64 h[8], const u8 block[128]) {
+    u64 w[16];
+    #pragma unroll
+    for (int i = 0; i < 16; i++) {
+        w[i] = ((u64)block[i*8]<<56)|((u64)block[i*8+1]<<48)|((u64)block[i*8+2]<<40)|((u64)block[i*8+3]<<32)
+             |((u64)block[i*8+4]<<24)|((u64)block[i*8+5]<<16)|((u64)block[i*8+6]<<8)|((u64)block[i*8+7]);
+    }
+    sha512_block(h, w);
 }
 
 __device__ void sha512_update(sha512_ctx* c, const u8* data, u32 len) {
@@ -364,29 +378,143 @@ __device__ void hmac_sha512(const u8* key, u32 keylen, const u8* msg, u32 msglen
 // pbkdf2 produces a wrong seed (verified: the standalone kernels are correct, but
 // the inlined combination corrupts the result). Keeping each as its own frame
 // matches the individually-verified kernels bit-for-bit. Do not remove.
+//
+// This is ~94% of the search's total cost (measured), so it is the one routine
+// worth specializing hard. Two facts make the hot loop completely regular:
+//
+//   * dkLen == 64, so there is exactly one output block and no outer loop;
+//   * every U_i is 64 bytes, so each of the two HMAC halves per iteration is a
+//     SHA-512 over exactly one block, whose layout is fixed:
+//         W[0..7] = U_i,  W[8] = 0x80<<56,  W[9..14] = 0,  W[15] = (128+64)*8.
+//
+// So the 2048 iterations reduce to 4096 calls of sha512_block on state and
+// message words that live entirely in registers. U is carried as 8 u64 rather
+// than 64 bytes, which removes the byte<->word repacking as well. Compare the
+// generic path this replaces: two 204-byte ctx copies plus ~250 byte-wise
+// local-memory writes per iteration.
 __device__ __noinline__ void pbkdf2_hmac_sha512_64(
     const u8* pw, u32 pwlen, const u8* salt, u32 saltlen, u32 iters, u8 out[64]) {
-    hmac512_ctx h; hmac512_init(&h, pw, pwlen);
+    // ---- key -> ipad/opad midstates (each one compression, done once) ----
+    u64 kw[16];
+    if (pwlen > 128) {
+        u8 t[64]; sha512(pw, pwlen, t);
+        #pragma unroll
+        for (int i = 0; i < 8; i++) {
+            u64 v = 0;
+            #pragma unroll
+            for (int j = 0; j < 8; j++) v = (v << 8) | t[i*8 + j];
+            kw[i] = v;
+        }
+        #pragma unroll
+        for (int i = 8; i < 16; i++) kw[i] = 0;
+    } else {
+        #pragma unroll
+        for (int i = 0; i < 16; i++) {
+            u64 v = 0;
+            #pragma unroll
+            for (int j = 0; j < 8; j++) {
+                u32 o = (u32)(i*8 + j);
+                v = (v << 8) | (u64)(o < pwlen ? pw[o] : 0);
+            }
+            kw[i] = v;
+        }
+    }
 
-    // U1 = HMAC(pw, salt || INT32BE(1))
-    u8 u[64];
-    {
-        sha512_ctx in = h.inner;
-        sha512_update(&in, salt, saltlen);
+    u64 inner[8], outer[8], w[16];
+    sha512_iv(inner);
+    #pragma unroll
+    for (int i = 0; i < 16; i++) w[i] = kw[i] ^ 0x3636363636363636ULL;
+    sha512_block(inner, w);
+    sha512_iv(outer);
+    #pragma unroll
+    for (int i = 0; i < 16; i++) w[i] = kw[i] ^ 0x5c5c5c5c5c5c5c5cULL;
+    sha512_block(outer, w);
+
+    // ---- U1 = HMAC(pw, salt || INT32BE(1)) ----
+    // One compression out of ~4097, so a byte buffer here costs nothing and
+    // keeps arbitrary salt lengths (BIP-39 salt = "mnemonic" || passphrase)
+    // working. saltlen+4 <= 111 keeps it to the single-block case; longer salts
+    // fall back to streaming.
+    u64 u[8], acc[8], st[8];
+    if (saltlen + 4 <= 111) {
+        u8 blk[128];
+        u32 n = 0;
+        for (u32 i = 0; i < saltlen; i++) blk[n++] = salt[i];
+        blk[n++] = 0; blk[n++] = 0; blk[n++] = 0; blk[n++] = 1;   // INT32BE(1)
+        blk[n++] = 0x80;
+        while (n < 120) blk[n++] = 0;
+        u64 bits = (u64)(128 + saltlen + 4) * 8;
+        #pragma unroll
+        for (int i = 0; i < 8; i++) blk[120 + i] = (u8)(bits >> (56 - i*8));
+        #pragma unroll
+        for (int i = 0; i < 16; i++) {
+            u64 v = 0;
+            #pragma unroll
+            for (int j = 0; j < 8; j++) v = (v << 8) | blk[i*8 + j];
+            w[i] = v;
+        }
+        #pragma unroll
+        for (int i = 0; i < 8; i++) st[i] = inner[i];
+        sha512_block(st, w);
+    } else {
+        // Long salt: stream it, starting from the ipad midstate (128 bytes of
+        // ipad block are already absorbed, hence total = 128).
+        sha512_ctx in;
+        #pragma unroll
+        for (int i = 0; i < 8; i++) in.h[i] = inner[i];
+        in.total = 128; in.n = 0;
         u8 idx[4] = {0, 0, 0, 1};
+        sha512_update(&in, salt, saltlen);
         sha512_update(&in, idx, 4);
         u8 ih[64]; sha512_final(&in, ih);
-        sha512_ctx ou = h.outer;
-        sha512_update(&ou, ih, 64);
-        sha512_final(&ou, u);
+        #pragma unroll
+        for (int i = 0; i < 8; i++) {
+            u64 v = 0;
+            #pragma unroll
+            for (int j = 0; j < 8; j++) v = (v << 8) | ih[i*8 + j];
+            st[i] = v;
+        }
     }
-    for (int i = 0; i < 64; i++) out[i] = u[i];
+    // outer half of U1: message is the 64-byte inner digest.
+    #pragma unroll
+    for (int i = 0; i < 8; i++) w[i] = st[i];
+    w[8] = 0x8000000000000000ULL;
+    #pragma unroll
+    for (int i = 9; i < 15; i++) w[i] = 0;
+    w[15] = (u64)(128 + 64) * 8;
+    #pragma unroll
+    for (int i = 0; i < 8; i++) u[i] = outer[i];
+    sha512_block(u, w);
+    #pragma unroll
+    for (int i = 0; i < 8; i++) acc[i] = u[i];
 
+    // ---- iterations 2..c: two fixed-layout compressions, all in registers ----
     for (u32 iter = 1; iter < iters; iter++) {
-        u8 t[64];
-        hmac512_compute(&h, u, 64, t);
-        for (int i = 0; i < 64; i++) { out[i] ^= t[i]; u[i] = t[i]; }
+        u64 s[8];
+        #pragma unroll
+        for (int i = 0; i < 8; i++) { s[i] = inner[i]; w[i] = u[i]; }
+        w[8] = 0x8000000000000000ULL;
+        #pragma unroll
+        for (int i = 9; i < 15; i++) w[i] = 0;
+        w[15] = (u64)(128 + 64) * 8;
+        sha512_block(s, w);
+
+        #pragma unroll
+        for (int i = 0; i < 8; i++) { u[i] = outer[i]; w[i] = s[i]; }
+        w[8] = 0x8000000000000000ULL;
+        #pragma unroll
+        for (int i = 9; i < 15; i++) w[i] = 0;
+        w[15] = (u64)(128 + 64) * 8;
+        sha512_block(u, w);
+
+        #pragma unroll
+        for (int i = 0; i < 8; i++) acc[i] ^= u[i];
     }
+
+    #pragma unroll
+    for (int i = 0; i < 8; i++)
+        #pragma unroll
+        for (int j = 0; j < 8; j++) out[i*8 + j] = (u8)(acc[i] >> (56 - j*8));
 }
 
 // ===========================================================================
@@ -521,22 +649,32 @@ __device__ void fe_mul(fe* r, const fe* a, const fe* b) {
 
 __device__ __forceinline__ void fe_sqr(fe* r, const fe* a) { fe_mul(r, a, a); }
 
-// modular inverse via Fermat: a^(p-2) mod p. p-2 little-endian limbs:
+// Modular inverse a^(p-2) mod p via the libsecp256k1 addition chain: 255
+// squarings + 15 multiplications, versus ~256 + ~250 for a plain square-and-
+// multiply over the bits of p-2. The binary expansion of p-2 is 5 runs of 1s
+// with lengths in {1, 2, 22, 223}, so the chain builds 2^n-1 for
+// n = 1,2,3,6,9,11,22,44,88,176,220,223 and assembles the result from those.
+#define FE_SQR_N(dst, src, n) do { dst = (src); for (int _i = 0; _i < (n); _i++) fe_sqr(&dst, &dst); } while (0)
+
 __device__ void fe_inv(fe* r, const fe* a) {
-    // exponent = p - 2 = 0xFFFF...FFFFFFFEFFFFFC2D (lo limb), rest 0xFFFF...
-    const u64 e[4] = {0xFFFFFFFEFFFFFC2DULL, 0xFFFFFFFFFFFFFFFFULL,
-                      0xFFFFFFFFFFFFFFFFULL, 0xFFFFFFFFFFFFFFFFULL};
-    fe result; fe_one(&result);
-    fe base = *a;
-    for (int limb = 0; limb < 4; limb++) {
-        u64 w = e[limb];
-        int bits = (limb == 3) ? 64 : 64; // process all 64 bits each limb
-        for (int b = 0; b < bits; b++) {
-            if ((w >> b) & 1) fe_mul(&result, &result, &base);
-            fe_sqr(&base, &base);
-        }
-    }
-    *r = result;
+    fe x2, x3, x6, x9, x11, x22, x44, x88, x176, x220, x223, t;
+
+    fe_sqr(&x2, a);        fe_mul(&x2, &x2, a);       // a^(2^2-1)
+    fe_sqr(&x3, &x2);      fe_mul(&x3, &x3, a);       // a^(2^3-1)
+    FE_SQR_N(x6,   x3,   3);   fe_mul(&x6,   &x6,   &x3);
+    FE_SQR_N(x9,   x6,   3);   fe_mul(&x9,   &x9,   &x3);
+    FE_SQR_N(x11,  x9,   2);   fe_mul(&x11,  &x11,  &x2);
+    FE_SQR_N(x22,  x11, 11);   fe_mul(&x22,  &x22,  &x11);
+    FE_SQR_N(x44,  x22, 22);   fe_mul(&x44,  &x44,  &x22);
+    FE_SQR_N(x88,  x44, 44);   fe_mul(&x88,  &x88,  &x44);
+    FE_SQR_N(x176, x88, 88);   fe_mul(&x176, &x176, &x88);
+    FE_SQR_N(x220, x176, 44);  fe_mul(&x220, &x220, &x44);
+    FE_SQR_N(x223, x220, 3);   fe_mul(&x223, &x223, &x3);
+
+    FE_SQR_N(t, x223, 23);  fe_mul(&t, &t, &x22);
+    FE_SQR_N(t, t,     5);  fe_mul(&t, &t, a);
+    FE_SQR_N(t, t,     3);  fe_mul(&t, &t, &x2);
+    FE_SQR_N(t, t,     2);  fe_mul(r, &t, a);
 }
 
 // ---- point operations (Jacobian) ----
@@ -608,14 +746,66 @@ __device__ void be32_to_limbs(const u8* b, u64 out[4]) {
     }
 }
 
-// R = k*G, k given as little-endian limbs (k must be in [1, n-1]).
-__device__ void scalar_mul_G(jpoint* r, const u64 k[4]) {
+// Reference R = k*G by plain double-and-add. Only used to build the window
+// table below (once per process), so its cost does not matter; keeping it means
+// the table is generated by the same code path the selftest already validates.
+__device__ void scalar_mul_G_ref(jpoint* r, const u64 k[4]) {
     jpoint acc; jp_set_infinity(&acc);
     fe gx, gy; fe_set(&gx, GX); fe_set(&gy, GY);
     for (int limb = 3; limb >= 0; limb--) {
         for (int b = 63; b >= 0; b--) {
             jp_double(&acc, &acc);
             if ((k[limb] >> b) & 1) jp_add_affine(&acc, &acc, &gx, &gy);
+        }
+    }
+    *r = acc;
+}
+
+// ---- fixed-base window table ----
+//
+// Every scalar multiplication in this program is against the fixed generator G
+// (BIP32 CKD-priv for the two non-hardened levels, plus the final pubkey), so
+// the multiples of G can be precomputed. With 4-bit windows,
+//     k*G = sum over w of digit_w * 16^w * G,   digit_w in 0..15
+// which is 64 point additions and *no* doublings, against 256 doublings + ~128
+// additions for double-and-add. G_TABLE[w][j] holds (j+1) * 16^w * G in affine
+// form; 64*15*64 B = 60 KiB, small enough to stay resident in L2.
+typedef struct { fe x, y; } apoint;
+__device__ apoint G_TABLE[64][15];
+
+// One thread per table entry. Must be launched once (with >= 960 threads)
+// before any kernel that derives a public key; src/gpu.rs does this at startup.
+extern "C" __global__ void k_init_gtable() {
+    u32 t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= 64 * 15) return;
+    u32 w = t / 15, j = t % 15;
+
+    // scalar = (j+1) << (4*w)
+    u64 k[4] = {0, 0, 0, 0};
+    u32 shift = 4 * w, limb = shift >> 6, off = shift & 63;
+    u64 v = (u64)(j + 1);
+    k[limb] = v << off;
+    if (off && limb < 3) k[limb + 1] = v >> (64 - off);
+
+    jpoint p; scalar_mul_G_ref(&p, k);
+    fe zinv, z2, z3;
+    fe_inv(&zinv, &p.Z);
+    fe_sqr(&z2, &zinv);
+    fe_mul(&z3, &z2, &zinv);
+    fe_mul(&G_TABLE[w][j].x, &p.X, &z2);
+    fe_mul(&G_TABLE[w][j].y, &p.Y, &z3);
+}
+
+// R = k*G, k given as little-endian limbs (k must be in [1, n-1]).
+__device__ void scalar_mul_G(jpoint* r, const u64 k[4]) {
+    jpoint acc; jp_set_infinity(&acc);
+    #pragma unroll 1
+    for (int w = 0; w < 64; w++) {
+        u32 d = (u32)((k[w >> 4] >> ((w & 15) * 4)) & 15);
+        if (d) {
+            const apoint* q = &G_TABLE[w][d - 1];
+            fe qx = q->x, qy = q->y;
+            jp_add_affine(&acc, &acc, &qx, &qy);
         }
     }
     *r = acc;

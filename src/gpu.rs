@@ -24,6 +24,18 @@ impl Gpu {
         let module = Module::from_ptx(PTX, &[]).context("loading kernels PTX")?;
         let stream =
             Stream::new(StreamFlags::NON_BLOCKING, None).context("creating CUDA stream")?;
+
+        // Build the fixed-base window table of multiples of G. Every kernel that
+        // derives a public key reads it, so it must run before anything else.
+        let init = module
+            .get_function("k_init_gtable")
+            .context("loading k_init_gtable")?;
+        unsafe {
+            launch!(init<<<(64 * 15 + 255) / 256, 256, 0, stream>>>())
+                .context("launching k_init_gtable")?;
+        }
+        stream.synchronize().context("building G table")?;
+
         Ok(Self {
             _context,
             module,
@@ -245,7 +257,7 @@ impl Gpu {
     /// stays flat. `report_every` controls progress logging cadence.
     pub fn search(
         &self,
-        candidates: impl Iterator<Item = [u16; 12]>,
+        candidates: impl Iterator<Item = [u16; 12]> + Send + 'static,
         wordlist: &GpuWordlist,
         target_h160: &[u8; 20],
         batch_size: usize,
@@ -256,33 +268,59 @@ impl Gpu {
         let filter = self.module.get_function("k_filter")?;
         let pipeline = self.module.get_function("k_pipeline")?;
 
-        // Reusable device buffers (sized for a full batch).
+        // All device buffers are allocated once and reused. Allocating inside
+        // the loop cost four cudaMalloc/cudaFree pairs per batch, each of which
+        // implicitly synchronizes the device.
         let d_survivors = unsafe { DeviceBuffer::<u32>::uninitialized(batch_size)? };
+        let d_cand = unsafe { DeviceBuffer::<u16>::uninitialized(batch_size * 12)? };
+        let mut d_counter = DeviceBuffer::from_slice(&[0u32])?;
+        let d_found_flag = DeviceBuffer::from_slice(&[0u32])?;
+        let d_found_idx = DeviceBuffer::from_slice(&[0u32])?;
 
-        let mut buf: Vec<u16> = Vec::with_capacity(batch_size * 12);
-        let mut batch_start: usize = 0;
-        let mut checked: usize = 0;
-        let block = 256u32;
-        let stream = &self.stream;
-        let mut it = candidates;
-
-        loop {
-            buf.clear();
-            for _ in 0..batch_size {
-                match it.next() {
-                    Some(c) => buf.extend_from_slice(&c),
-                    None => break,
+        // Generating a batch takes ~10-15% of the time the GPU spends on it, and
+        // it used to run between launches with the device idle. A producer thread
+        // fills the next batch while the current one is in flight; buffers cycle
+        // back over `empty` so nothing is reallocated.
+        let (full_tx, full_rx) = std::sync::mpsc::sync_channel::<Vec<u16>>(1);
+        let (empty_tx, empty_rx) = std::sync::mpsc::channel::<Vec<u16>>();
+        for _ in 0..2 {
+            let _ = empty_tx.send(Vec::with_capacity(batch_size * 12));
+        }
+        let producer = std::thread::spawn(move || {
+            let mut it = candidates;
+            while let Ok(mut buf) = empty_rx.recv() {
+                buf.clear();
+                for _ in 0..batch_size {
+                    match it.next() {
+                        Some(c) => buf.extend_from_slice(&c),
+                        None => break,
+                    }
+                }
+                let last = buf.len() < batch_size * 12;
+                // A send error just means the consumer stopped (hit found).
+                if full_tx.send(buf).is_err() || last {
+                    return;
                 }
             }
+        });
+
+        let mut batch_start: usize = 0;
+        let mut checked: usize = 0;
+        let block = 64u32;
+        let stream = &self.stream;
+
+        let result = loop {
+            let buf = match full_rx.recv() {
+                Ok(b) => b,
+                Err(_) => break None, // producer finished
+            };
             if buf.is_empty() {
-                return Ok(None);
+                break None;
             }
             let n = buf.len() / 12;
 
-            let d_cand = DeviceBuffer::from_slice(&buf)?;
-            let d_counter = DeviceBuffer::from_slice(&[0u32])?;
-            let d_found_flag = DeviceBuffer::from_slice(&[0u32])?;
-            let d_found_idx = DeviceBuffer::from_slice(&[0u32])?;
+            d_cand.index(0..buf.len()).copy_from(&buf[..])?;
+            d_counter.copy_from(&[0u32])?;
 
             // Pass 1: checksum filter -> compacted survivors.
             let grid = ((n as u32) + block - 1) / block;
@@ -324,18 +362,32 @@ impl Gpu {
                 let local = found_idx[0] as usize;
                 let mut indices = [0u16; 12];
                 indices.copy_from_slice(&buf[local * 12..local * 12 + 12]);
-                return Ok(Some(SearchHit {
+                break Some(SearchHit {
                     global_index: batch_start + local,
                     indices,
-                }));
+                });
             }
 
             checked += n;
             batch_start += n;
+            let short_batch = n < batch_size;
+            let _ = empty_tx.send(buf);
             println!("Checked {} candidates...", crate::format_number(checked));
             use std::io::Write;
             let _ = std::io::stdout().flush();
-        }
+            if short_batch {
+                break None; // last (partial) batch
+            }
+        };
+
+        // Break out of the loop early (a hit) and the producer may be parked in
+        // either direction, so both of its peers have to go before the join:
+        // dropping the receiver fails its pending send, dropping the sender ends
+        // its wait for the next empty buffer.
+        drop(full_rx);
+        drop(empty_tx);
+        let _ = producer.join();
+        Ok(result)
     }
 }
 
@@ -425,6 +477,21 @@ pub fn run_selftest() -> Result<bool> {
         salts.push(b"mnemonic".to_vec());
         want_seeds.push(m.to_seed("").to_vec());
     }
+    // A Japanese mnemonic is ~220 bytes of UTF-8, past HMAC's 128-byte block, so
+    // the key gets hashed before use. English phrases never reach that path.
+    // Built from entropy rather than a literal: the wordlist is NFKD, in which
+    // dakuten are separate code points, so a composed literal would not match.
+    let m = Mnemonic::from_entropy_in(Language::Japanese, &[0u8; 16])?;
+    let jp_bytes = m.to_string().into_bytes();
+    anyhow::ensure!(
+        jp_bytes.len() > 128,
+        "expected the Japanese mnemonic to exceed one HMAC block, got {}",
+        jp_bytes.len()
+    );
+    pws.push(jp_bytes);
+    salts.push(b"mnemonic".to_vec());
+    want_seeds.push(m.to_seed("").to_vec());
+
     let got = gpu.pbkdf2_batch(&pws, &salts, 2048)?;
     let pbkdf2_ok = got.iter().zip(&want_seeds).all(|(g, w)| g == w);
     report("PBKDF2-HMAC-SHA512 / BIP-39 seed", pbkdf2_ok, &mut all_ok);
