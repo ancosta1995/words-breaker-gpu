@@ -109,8 +109,8 @@ HMAC, PBKDF2, secp256k1, BIP32) match the reference CPU crates bit-for-bit.
 
 ## Performance Notes
 
-- 12 words have 479,001,600 (12!) possible permutations; supplying 10 or 11 words
-  multiplies this by up to 2048 per missing word
+- 12 known words: 479,001,600 (12!) candidates. 11 known words: 12! × 2048.
+  10 known words: (12! / 2) × 2048², with each pair of open positions filled once
 - The whole space is streamed and searched (there is no fixed permutation cap)
 - Invalid BIP-39 checksums are filtered out cheaply before the expensive work,
   which removes 15/16 of candidates for the cost of one SHA-256

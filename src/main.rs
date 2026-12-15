@@ -5,7 +5,6 @@ use bitcoin::bip32::{DerivationPath, Xpriv};
 use bitcoin::secp256k1::Secp256k1;
 use bitcoin::{Network, PublicKey};
 use clap::Parser;
-use itertools::Itertools;
 use rayon::iter::ParallelBridge;
 use rayon::prelude::*;
 use std::io::{self, Write};
@@ -17,8 +16,11 @@ mod candidates;
 mod gpu;
 
 #[derive(Parser, Debug)]
-#[command(about = "Try permutations of BIP-39 words (10-12) to match a BTC legacy address. \
-Missing words (when 10 or 11 are given) are filled from the 2048-word BIP-39 list.", version)]
+#[command(
+    about = "Try permutations of BIP-39 words (10-12) to match a BTC legacy address. \
+Missing words (when 10 or 11 are given) are filled from the 2048-word BIP-39 list.",
+    version
+)]
 struct Args {
     /// Target legacy Bitcoin address (Base58, starting with '1').
     /// Optional only when --selftest is given.
@@ -150,16 +152,7 @@ fn search_permutations_gpu(
     let wordlist: &'static [&'static str] = language.words_by_prefix("");
     let gpu_wordlist = gpu::GpuWordlist::new(wordlist)?;
     let target_h160 = p2pkh_hash160(target)?;
-
-    // Map each supplied word to its BIP-39 index.
-    let mut known_idx: Vec<u16> = Vec::with_capacity(words.len());
-    for w in words {
-        let pos = wordlist
-            .iter()
-            .position(|x| *x == w)
-            .with_context(|| format!("Word '{w}' is not in the {language} BIP-39 wordlist"))?;
-        known_idx.push(pos as u16);
-    }
+    let known_idx = known_indices(words, wordlist, &language)?;
 
     let missing = 12 - words.len();
     if missing > 0 {
@@ -170,7 +163,7 @@ fn search_permutations_gpu(
             wordlist.len()
         );
     }
-    let total = total_candidates(words.len(), wordlist.len(), missing);
+    let total = candidates::total_candidates(words.len(), wordlist.len(), missing);
     println!(
         "Searching {} candidates on GPU (streamed)...",
         format_number(total)
@@ -252,22 +245,27 @@ fn search_permutations_parallel(
         );
     }
 
-    let total = total_candidates(words.len(), wordlist.len(), missing);
+    let total = candidates::total_candidates(words.len(), wordlist.len(), missing);
     println!(
         "Searching {} candidates (streamed, not held in memory)...",
         format_number(total)
     );
     let _ = io::stdout().flush();
 
-    // Stream candidate phrases lazily: known words are permuted, and missing
-    // word(s) are inserted into every gap from the wordlist on demand. Nothing
+    // Same index stream as the GPU search, joined back into phrases. Nothing
     // is collected up front, so memory stays flat regardless of how many
     // candidates exist.
-    let owned_words: Vec<String> = words.to_vec();
-    let candidates = owned_words
-        .into_iter()
-        .permutations(words.len())
-        .flat_map(move |base| insert_missing(base, missing, wordlist).map(|v| v.join(" ")));
+    let known_idx = known_indices(words, wordlist, &language)?;
+    let candidates = candidates::stream(known_idx, wordlist.len()).map(move |idx| {
+        let mut phrase = String::new();
+        for (n, i) in idx.into_iter().enumerate() {
+            if n > 0 {
+                phrase.push(' ');
+            }
+            phrase.push_str(wordlist[i as usize]);
+        }
+        phrase
+    });
 
     let counter = Arc::new(AtomicUsize::new(0));
     let found = Arc::new(AtomicBool::new(false));
@@ -330,36 +328,18 @@ fn search_permutations_parallel(
     }
 }
 
-/// Number of candidate phrases for `n` known words with `missing` slots filled
-/// from a wordlist of `wordlist_len` words: n! * wordlist_len^missing.
-fn total_candidates(n: usize, wordlist_len: usize, missing: usize) -> usize {
-    let factorial: usize = (1..=n).product::<usize>().max(1);
-    factorial * wordlist_len.pow(missing as u32)
-}
-
-/// Lazily inserts `remaining` words from `wordlist` into every gap of `seq`,
-/// recursing until full 12-word phrases are produced. `remaining` is at most 2
-/// (12 minus the 10-12 words the user supplies), so the recursion is shallow.
-fn insert_missing(
-    seq: Vec<String>,
-    remaining: usize,
-    wordlist: &'static [&'static str],
-) -> Box<dyn Iterator<Item = Vec<String>> + Send> {
-    if remaining == 0 {
-        return Box::new(std::iter::once(seq));
+/// Maps each supplied word to its BIP-39 index. Both searches consume the same
+/// index stream from `candidates`.
+fn known_indices(words: &[String], wordlist: &[&str], language: &Language) -> Result<Vec<u16>> {
+    let mut known_idx = Vec::with_capacity(words.len());
+    for w in words {
+        let pos = wordlist
+            .iter()
+            .position(|x| *x == w)
+            .with_context(|| format!("Word '{w}' is not in the {language} BIP-39 wordlist"))?;
+        known_idx.push(pos as u16);
     }
-
-    let len = seq.len();
-    Box::new((0..=len).flat_map(move |pos| {
-        let seq = seq.clone();
-        wordlist.iter().flat_map(move |&word| {
-            let mut next = Vec::with_capacity(seq.len() + 1);
-            next.extend_from_slice(&seq[..pos]);
-            next.push(word.to_string());
-            next.extend_from_slice(&seq[pos..]);
-            insert_missing(next, remaining - 1, wordlist)
-        })
-    }))
+    Ok(known_idx)
 }
 
 /// Returns the words in `phrase` that were not part of the originally supplied
