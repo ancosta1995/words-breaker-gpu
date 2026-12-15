@@ -1,10 +1,10 @@
 # Words Breaker
 
-A command-line tool that attempts to recover a BIP-39 mnemonic seed phrase by testing permutations of 12 known words against a target Bitcoin legacy address.
+A command-line tool that attempts to recover a BIP-39 mnemonic seed phrase by testing permutations of known words against a target Bitcoin address.
 
 ## Use Case
 
-If you have 12 BIP-39 mnemonic words but don't remember the correct order, this tool will brute-force permutations to find the combination that derives to your known Bitcoin address.
+If you have at least 10 BIP-39 mnemonic words but don't remember which 12 form the phrase, or in which order, this tool tries the arrangements that derive to your known Bitcoin address at a chosen BIP32 path. With 10 to 12 words it fills the gaps from the wordlist. With more than 12 it tries every ordered selection of 12 from that set.
 
 ## Prerequisites
 
@@ -45,6 +45,24 @@ The binary will be located at `target/release/words-breaker`.
 
 ## Usage
 
+Edit `words-breaker.toml` (copy it from `words-breaker.example.toml`) and run that file:
+
+```bash
+cp words-breaker.example.toml words-breaker.toml
+./target/release/words-breaker words-breaker.toml
+```
+
+With no arguments, `./target/release/words-breaker` reads `./words-breaker.toml` when that file exists. `words-breaker.toml` is gitignored so the seed phrase is not committed.
+
+The file sets the address, the BIP32 path of that address, the words, and the language. A `3...` address is treated as BIP49 nested SegWit. `bc1q...` is native SegWit. An address starting with `1` is legacy.
+
+Two word modes:
+
+- **10 to 12 words.** Those words are all in the phrase. Each missing word is taken from the full BIP-39 list.
+- **More than 12 words.** The phrase is some ordered selection of 12 words from that set. The others are left out. No other wordlist entries are tried. A word listed twice is a separate entry, so it can appear twice in one phrase.
+
+The same search can still be started from the command line:
+
 ```
 words-breaker <TARGET_ADDRESS> <WORD1> <WORD2> ... <WORD12> [OPTIONS]
 ```
@@ -53,13 +71,15 @@ words-breaker <TARGET_ADDRESS> <WORD1> <WORD2> ... <WORD12> [OPTIONS]
 
 | Argument | Description |
 |----------|-------------|
-| `TARGET_ADDRESS` | Target legacy Bitcoin (P2PKH) address (Base58, starting with `1`) |
-| `WORD1..WORDN` | 10, 11, or 12 BIP-39 words in any order. With 10 or 11 words, the missing word(s) are completed from the 2048-word BIP-39 list. |
+| `TARGET_ADDRESS` | Mainnet address (`1...`, `3...`, or `bc1q...`), or a path to a TOML config file |
+| `WORD1..WORDN` | At least 10 BIP-39 words. With 10-12, missing words come from the wordlist. With more than 12, every ordered 12-word selection is tried. |
 
 ### Options
 
 | Option | Default | Description |
 |--------|---------|-------------|
+| `-c, --config` | | TOML file with address, path, words, and language |
+| `--path` | `m/44'/0'/0'/0/0` | BIP32 path of the target address |
 | `-l, --language` | `english` | BIP-39 wordlist language |
 | `-t, --threads` | `0` (all cores) | CPU threads (CPU path only) |
 | `--cpu` | off | Force the CPU (rayon) search instead of the GPU |
@@ -102,9 +122,10 @@ HMAC, PBKDF2, secp256k1, BIP32) match the reference CPU crates bit-for-bit.
 1. Streams permutations of the provided words (completing missing words when 10/11
    are given), as compact 12-index arrays — nothing is held fully in memory
 2. On the GPU, each candidate is checksum-filtered, then survivors are derived:
-   PBKDF2-HMAC-SHA512 seed → BIP32 `m/44'/0'/0'/0/0` → secp256k1 public key →
-   `RIPEMD160(SHA256(pubkey))`
-3. The resulting hash160 is compared against the target address's hash160
+   PBKDF2-HMAC-SHA512 seed → the BIP32 path from the config (default
+   `m/44'/0'/0'/0/0`) → secp256k1 public key → the 20-byte payload of the
+   target address
+3. That payload is compared against the target address
 4. Stops and outputs the correct phrase when a match is found
 
 ## Performance Notes

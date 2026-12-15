@@ -13,3 +13,5 @@ rayon = "1.10"
 num_cpus = "1.16"
 cust = "0.3"
 hex = "0.4"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"

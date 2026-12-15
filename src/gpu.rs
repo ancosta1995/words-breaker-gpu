@@ -46,7 +46,12 @@ impl Gpu {
     /// Runs a one-message-per-thread hash kernel over `inputs`, returning a
     /// `digest_len`-byte digest per input. The kernel signature must be
     /// `(const u8* msgs, const u32* lens, u32 stride, u8* out, u32 n)`.
-    fn hash_batch(&self, kernel: &str, inputs: &[Vec<u8>], digest_len: usize) -> Result<Vec<Vec<u8>>> {
+    fn hash_batch(
+        &self,
+        kernel: &str,
+        inputs: &[Vec<u8>],
+        digest_len: usize,
+    ) -> Result<Vec<Vec<u8>>> {
         let n = inputs.len();
         let (packed, lens, stride) = pack(inputs);
 
@@ -122,11 +127,23 @@ impl Gpu {
         Ok(out.chunks(33).map(|c| c.try_into().unwrap()).collect())
     }
 
-    /// One 20-byte P2PKH hash160 (path m/44'/0'/0'/0/0) per 64-byte seed.
-    fn seed_to_hash160_batch(&self, seeds: &[[u8; 64]]) -> Result<Vec<[u8; 20]>> {
+    /// One 20-byte address payload per 64-byte seed, derived along `path`.
+    /// `addr_kind` 0 is HASH160(pubkey); 1 is the BIP49 script hash.
+    fn seed_to_hash160_batch(
+        &self,
+        seeds: &[[u8; 64]],
+        path: &[u32],
+        addr_kind: u32,
+    ) -> Result<Vec<[u8; 20]>> {
         let n = seeds.len();
         let flat: Vec<u8> = seeds.iter().flatten().copied().collect();
         let d_seed = DeviceBuffer::from_slice(&flat)?;
+        let path_buf = if path.is_empty() {
+            vec![0u32]
+        } else {
+            path.to_vec()
+        };
+        let d_path = DeviceBuffer::from_slice(&path_buf)?;
         let d_out = DeviceBuffer::from_slice(&vec![0u8; n * 20])?;
 
         let func = self.module.get_function("k_seed_to_hash160")?;
@@ -134,7 +151,12 @@ impl Gpu {
         let stream = &self.stream;
         unsafe {
             launch!(func<<<grid, block, 0, stream>>>(
-                d_seed.as_device_ptr(), d_out.as_device_ptr(), n as u32
+                d_seed.as_device_ptr(),
+                d_path.as_device_ptr(),
+                path.len() as u32,
+                addr_kind,
+                d_out.as_device_ptr(),
+                n as u32
             ))?;
         }
         stream.synchronize()?;
@@ -240,7 +262,11 @@ impl GpuWordlist {
             packed[i * stride..i * stride + b.len()].copy_from_slice(b);
             lens[i] = b.len() as u8;
         }
-        Ok(Self { packed, lens, stride })
+        Ok(Self {
+            packed,
+            lens,
+            stride,
+        })
     }
 }
 
@@ -253,18 +279,28 @@ pub struct SearchHit {
 
 impl Gpu {
     /// Searches `candidates` (an iterator of 12 word-index arrays) for one whose
-    /// derived P2PKH hash160 equals `target_h160`. Streams in batches so memory
-    /// stays flat. `report_every` controls progress logging cadence.
+    /// derived address payload equals `target_h160`. `path` holds BIP32 child
+    /// numbers (hardened bit set). `addr_kind` matches `config::Target::kind`.
+    /// Streams in batches so memory stays flat.
     pub fn search(
         &self,
         candidates: impl Iterator<Item = [u16; 12]> + Send + 'static,
         wordlist: &GpuWordlist,
         target_h160: &[u8; 20],
+        path: &[u32],
+        addr_kind: u32,
         batch_size: usize,
     ) -> Result<Option<SearchHit>> {
         let d_wordlist = DeviceBuffer::from_slice(&wordlist.packed)?;
         let d_lens = DeviceBuffer::from_slice(&wordlist.lens)?;
         let d_target = DeviceBuffer::from_slice(target_h160)?;
+        let path_buf = if path.is_empty() {
+            vec![0u32]
+        } else {
+            path.to_vec()
+        };
+        let d_path = DeviceBuffer::from_slice(&path_buf)?;
+        let path_len = path.len() as u32;
         let filter = self.module.get_function("k_filter")?;
         let pipeline = self.module.get_function("k_pipeline")?;
 
@@ -346,6 +382,9 @@ impl Gpu {
                         d_wordlist.as_device_ptr(),
                         d_lens.as_device_ptr(),
                         wordlist.stride as u32,
+                        d_path.as_device_ptr(),
+                        path_len,
+                        addr_kind,
                         d_target.as_device_ptr(),
                         d_found_flag.as_device_ptr(),
                         d_found_idx.as_device_ptr()
@@ -452,8 +491,8 @@ pub fn run_selftest() -> Result<bool> {
     ];
     let got = gpu.hmac_batch(&hkeys, &hmsgs)?;
     let hmac_ok = hkeys.iter().zip(&hmsgs).zip(&got).all(|((k, m), g)| {
-        use bitcoin::hashes::{Hmac, HmacEngine};
         use bitcoin::hashes::HashEngine;
+        use bitcoin::hashes::{Hmac, HmacEngine};
         let mut eng = HmacEngine::<sha512::Hash>::new(k);
         eng.input(m);
         let want = Hmac::<sha512::Hash>::from_engine(eng).to_byte_array();
@@ -517,7 +556,11 @@ pub fn run_selftest() -> Result<bool> {
         let want = PublicKey::from_secret_key(&secp, &sk).serialize();
         g == &want
     });
-    report("secp256k1 priv->compressed pubkey (512 keys)", pubkey_ok, &mut all_ok);
+    report(
+        "secp256k1 priv->compressed pubkey (512 keys)",
+        pubkey_ok,
+        &mut all_ok,
+    );
 
     // --- scalar add mod n (vs SecretKey::add_tweak) ---
     let mut avec: Vec<[u8; 32]> = Vec::new();
@@ -540,27 +583,39 @@ pub fn run_selftest() -> Result<bool> {
     }
     let got = gpu.scalar_add_batch(&avec, &bvec)?;
     let addn_ok = got.iter().zip(&want_sum).all(|(g, w)| g == w);
-    report("secp256k1 scalar add mod n (256 pairs)", addn_ok, &mut all_ok);
+    report(
+        "secp256k1 scalar add mod n (256 pairs)",
+        addn_ok,
+        &mut all_ok,
+    );
 
-    // --- BIP32 m/44'/0'/0'/0/0 seed -> hash160 (vs bitcoin crate) ---
-    use bitcoin::bip32::{DerivationPath, Xpriv};
+    // --- BIP32 seed -> address payload along a path (vs bitcoin crate) ---
+    use bitcoin::bip32::Xpriv;
     use bitcoin::Network;
-    let path: DerivationPath = "m/44'/0'/0'/0/0".parse()?;
     let mut seeds: Vec<[u8; 64]> = Vec::new();
-    let mut want_h160: Vec<[u8; 20]> = Vec::new();
     for p in phrases {
         let m = Mnemonic::parse_in_normalized(Language::English, p)?;
-        let seed = m.to_seed("");
-        let xprv = Xpriv::new_master(Network::Bitcoin, &seed)?;
-        let child = xprv.derive_priv(&secp, &path)?;
-        let pubkey = bitcoin::PublicKey::new(child.private_key.public_key(&secp));
-        let h160 = pubkey.pubkey_hash().to_byte_array();
-        seeds.push(seed);
-        want_h160.push(h160);
+        seeds.push(m.to_seed(""));
     }
-    let got = gpu.seed_to_hash160_batch(&seeds)?;
-    let bip32_ok = got.iter().zip(&want_h160).all(|(g, w)| g == w);
-    report("BIP32 m/44'/0'/0'/0/0 seed->hash160", bip32_ok, &mut all_ok);
+    let mut bip32_ok = true;
+    for spec in ["m/44'/0'/0'/0/0", "m/84'/0'/0'/0/0", "m/49'/0'/0'/0/0"] {
+        let (path, indices) = crate::config::parse_path(spec)?;
+        let kind = if spec.starts_with("m/49'") { 1 } else { 0 };
+        let mut want = Vec::with_capacity(seeds.len());
+        for seed in &seeds {
+            let xprv = Xpriv::new_master(Network::Bitcoin, seed)?;
+            let child = xprv.derive_priv(&secp, &path)?;
+            let pubkey = bitcoin::PublicKey::new(child.private_key.public_key(&secp));
+            want.push(crate::config::derived_payload(&pubkey, kind));
+        }
+        let got = gpu.seed_to_hash160_batch(&seeds, &indices, kind)?;
+        bip32_ok &= got == want;
+    }
+    report(
+        "BIP32 path seed->address payload (44'/84'/49')",
+        bip32_ok,
+        &mut all_ok,
+    );
 
     Ok(all_ok)
 }

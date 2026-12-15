@@ -1,42 +1,52 @@
 use anyhow::{Context, Result};
 use bip39::{Language, Mnemonic};
-use bitcoin::address::{Address, NetworkChecked, NetworkUnchecked};
-use bitcoin::bip32::{DerivationPath, Xpriv};
+use bitcoin::bip32::Xpriv;
 use bitcoin::secp256k1::Secp256k1;
 use bitcoin::{Network, PublicKey};
 use clap::Parser;
 use rayon::iter::ParallelBridge;
 use rayon::prelude::*;
 use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
 mod candidates;
+mod config;
 mod gpu;
 
 #[derive(Parser, Debug)]
 #[command(
-    about = "Try permutations of BIP-39 words (10-12) to match a BTC legacy address. \
-Missing words (when 10 or 11 are given) are filled from the 2048-word BIP-39 list.",
+    about = "Try BIP-39 word arrangements to match a Bitcoin address. \
+10-12 words fill the gaps from the wordlist; more than 12 tries every 12-word selection. \
+Settings can come from a TOML file: words-breaker words-breaker.toml",
     version
 )]
 struct Args {
-    /// Target legacy Bitcoin address (Base58, starting with '1').
-    /// Optional only when --selftest is given.
+    /// Target address, or a path to a TOML config file.
+    /// Optional when --selftest is given or ./words-breaker.toml exists.
     target_address: Option<String>,
 
-    /// 10, 11, or 12 words (unordered or partially ordered). Missing words are
-    /// completed from the BIP-39 wordlist.
+    /// 10 or more words. With 10-12, missing words come from the BIP-39 list.
+    /// With more than 12, every ordered 12-word selection from the set is tried.
     words: Vec<String>,
 
-    /// BIP-39 wordlist language (english, portuguese, spanish, french, italian, czech, korean, japanese, chinese-simplified, chinese-traditional)
-    #[arg(long, short, default_value = "english")]
-    language: String,
+    /// TOML file with address, path, words, and language.
+    #[arg(long, short = 'c')]
+    config: Option<PathBuf>,
 
-    /// Number of threads to use (defaults to number of CPU cores)
-    #[arg(long, short, default_value_t = 0)]
-    threads: usize,
+    /// BIP32 path of the address. Defaults to m/44'/0'/0'/0/0, or to the config file.
+    #[arg(long)]
+    path: Option<String>,
+
+    /// BIP-39 wordlist language. Defaults to english, or to the config file.
+    #[arg(long, short)]
+    language: Option<String>,
+
+    /// Number of CPU threads. Defaults to all cores, or to the config file.
+    #[arg(long, short)]
+    threads: Option<usize>,
 
     /// Verify each GPU crypto primitive against the CPU reference and exit.
     #[arg(long)]
@@ -62,35 +72,23 @@ fn main() -> Result<()> {
         }
     }
 
-    let target_address = args
-        .target_address
-        .as_deref()
-        .context("Missing target address")?;
-
-    if !(10..=12).contains(&args.words.len()) {
-        anyhow::bail!("Expected 10, 11, or 12 words, got {}", args.words.len());
-    }
-
-    let target_address_unchecked = target_address
-        .parse::<Address<NetworkUnchecked>>()
-        .context("Invalid target Bitcoin address")?;
-
-    let target_address: Address<NetworkChecked> = target_address_unchecked
-        .require_network(Network::Bitcoin.into())
-        .context("This tool currently only supports mainnet legacy addresses")?;
-
-    let language = parse_language(&args.language)?;
+    let req = resolve(args)?;
+    println!(
+        "Address: {} ({})",
+        req.target.address, req.target.kind_label
+    );
+    println!("Path: {}", req.path);
     let start = Instant::now();
 
     // GPU by default; fall back to CPU if no CUDA device or on --cpu.
-    let found = if args.cpu {
-        run_cpu_search(&args, &target_address, language)?
+    let found = if req.cpu {
+        run_cpu_search(&req)?
     } else {
-        match search_permutations_gpu(&args.words, &target_address, language) {
+        match search_permutations_gpu(&req) {
             Ok(found) => found,
             Err(e) => {
                 eprintln!("GPU search unavailable ({e:#}); falling back to CPU.");
-                run_cpu_search(&args, &target_address, language)?
+                run_cpu_search(&req)?
             }
         }
     };
@@ -106,84 +104,100 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+fn resolve(args: Args) -> Result<config::SearchRequest> {
+    let over = config::Overrides {
+        language: args.language.clone(),
+        path: args.path.clone(),
+        threads: args.threads,
+        cpu: args.cpu,
+    };
+    if let Some(path) = &args.config {
+        anyhow::ensure!(
+            args.target_address.is_none() && args.words.is_empty(),
+            "pass a config file or an address and words, not both"
+        );
+        anyhow::ensure!(path.is_file(), "config file not found: {}", path.display());
+        return config::load(path, &over);
+    }
+    if let Some(first) = args.target_address.as_deref() {
+        let path = Path::new(first);
+        if path.is_file() {
+            anyhow::ensure!(
+                args.words.is_empty(),
+                "pass a config file or an address and words, not both"
+            );
+            return config::load(path, &over);
+        }
+    } else if args.words.is_empty() && Path::new("words-breaker.toml").is_file() {
+        return config::load(Path::new("words-breaker.toml"), &over);
+    }
+
+    let address = args.target_address.as_deref().context(
+        "missing target address. Pass an address and at least 10 words, or run:\n  \
+         words-breaker words-breaker.toml\n\
+         Copy words-breaker.example.toml to words-breaker.toml and edit it.",
+    )?;
+    config::from_cli(
+        address,
+        args.words,
+        over.language.as_deref(),
+        over.path.as_deref(),
+        over.cpu,
+        over.threads.unwrap_or(0),
+    )
+}
+
 /// Configures the rayon pool and runs the CPU search.
-fn run_cpu_search(
-    args: &Args,
-    target_address: &Address<NetworkChecked>,
-    language: Language,
-) -> Result<bool> {
-    let num_threads = if args.threads == 0 {
+fn run_cpu_search(req: &config::SearchRequest) -> Result<bool> {
+    let num_threads = if req.threads == 0 {
         num_cpus::get()
     } else {
-        args.threads
+        req.threads
     };
     // build_global can only be called once; ignore an already-initialized pool.
     let _ = rayon::ThreadPoolBuilder::new()
         .num_threads(num_threads)
         .build_global();
     println!("Using CPU with {} threads", num_threads);
-    search_permutations_parallel(&args.words, target_address, language)
-}
-
-/// Extracts the 20-byte hash160 from a legacy P2PKH address.
-fn p2pkh_hash160(addr: &Address<NetworkChecked>) -> Result<[u8; 20]> {
-    let spk = addr.script_pubkey();
-    let bytes = spk.as_bytes();
-    // P2PKH scriptPubKey: OP_DUP OP_HASH160 <20> OP_EQUALVERIFY OP_CHECKSIG
-    if bytes.len() == 25 && bytes[0] == 0x76 && bytes[1] == 0xa9 && bytes[2] == 0x14 {
-        let mut h = [0u8; 20];
-        h.copy_from_slice(&bytes[3..23]);
-        Ok(h)
-    } else {
-        anyhow::bail!("Target is not a legacy P2PKH address")
-    }
+    search_permutations_parallel(req)
 }
 
 /// GPU equivalent of `search_permutations_parallel`. Maps the supplied words to
 /// BIP-39 indices, streams candidates to the GPU in batches, and reports a hit.
-fn search_permutations_gpu(
-    words: &[String],
-    target: &Address<NetworkChecked>,
-    language: Language,
-) -> Result<bool> {
+fn search_permutations_gpu(req: &config::SearchRequest) -> Result<bool> {
     let gpu = gpu::Gpu::new()?;
     println!("Using GPU (CUDA)");
 
+    let language = req.language;
+    let words = &req.words;
     let wordlist: &'static [&'static str] = language.words_by_prefix("");
     let gpu_wordlist = gpu::GpuWordlist::new(wordlist)?;
-    let target_h160 = p2pkh_hash160(target)?;
     let known_idx = known_indices(words, wordlist, &language)?;
-
-    let missing = 12 - words.len();
-    if missing > 0 {
-        println!(
-            "Got {} words; completing {} missing word(s) from the {}-word BIP-39 list.",
-            words.len(),
-            missing,
-            wordlist.len()
-        );
-    }
-    let total = candidates::total_candidates(words.len(), wordlist.len(), missing);
+    let (total, pool) = search_plan(words.len(), wordlist.len())?;
     println!(
         "Searching {} candidates on GPU (streamed)...",
         format_number(total)
     );
 
-    let candidates = candidates::stream(known_idx, wordlist.len());
+    let candidates = index_stream(known_idx, wordlist.len(), pool);
     let batch_size = 1 << 20;
-    let hit = gpu.search(candidates, &gpu_wordlist, &target_h160, batch_size)?;
+    let hit = gpu.search(
+        candidates,
+        &gpu_wordlist,
+        &req.target.hash,
+        &req.path_indices,
+        req.target.kind,
+        batch_size,
+    )?;
 
     match hit {
         Some(h) => {
             let phrase: Vec<&str> = h.indices.iter().map(|&i| wordlist[i as usize]).collect();
             let phrase = phrase.join(" ");
             println!("Found matching mnemonic: {}", phrase);
-            if missing > 0 {
-                let recovered = recovered_words(words, &phrase);
-                println!("Recovered missing word(s): {}", recovered.join(" "));
-            }
+            report_word_diff(words, &phrase, pool);
             println!("Candidate index (0-based): {}", h.global_index);
-            println!("Derived address: {}", target);
+            println!("Derived address: {}", req.target.address);
             Ok(true)
         }
         None => Ok(false),
@@ -202,50 +216,20 @@ pub fn format_number(n: usize) -> String {
     }
 }
 
-fn parse_language(lang: &str) -> Result<Language> {
-    match lang.to_lowercase().as_str() {
-        "english" => Ok(Language::English),
-        "portuguese" => Ok(Language::Portuguese),
-        "spanish" => Ok(Language::Spanish),
-        "french" => Ok(Language::French),
-        "italian" => Ok(Language::Italian),
-        "czech" => Ok(Language::Czech),
-        "korean" => Ok(Language::Korean),
-        "japanese" => Ok(Language::Japanese),
-        "chinese-simplified" => Ok(Language::SimplifiedChinese),
-        "chinese-traditional" => Ok(Language::TraditionalChinese),
-        _ => anyhow::bail!("Unknown language: {}. Supported: english, portuguese, spanish, french, italian, czech, korean, japanese, chinese-simplified, chinese-traditional", lang),
-    }
-}
-
-fn search_permutations_parallel(
-    words: &[String],
-    target: &Address<NetworkChecked>,
-    language: Language,
-) -> Result<bool> {
-    let derivation_path: DerivationPath = "m/44'/0'/0'/0/0".parse()?;
-    let target_str = target.to_string();
+fn search_permutations_parallel(req: &config::SearchRequest) -> Result<bool> {
+    let language = req.language;
+    let words = &req.words;
+    let derivation_path = req.path.clone();
+    let target_hash = req.target.hash;
+    let addr_kind = req.target.kind;
+    let target_str = req.target.address.to_string();
 
     // Create shared Secp256k1 context (thread-safe)
     let secp = Arc::new(Secp256k1::new());
 
-    // A valid BIP-39 mnemonic needs 12 words. Whatever is missing is completed
-    // from the full 2048-word list for the chosen language.
-    let missing = 12 - words.len();
-
     // `words_by_prefix("")` matches every word, so it yields the full wordlist.
     let wordlist: &'static [&'static str] = language.words_by_prefix("");
-
-    if missing > 0 {
-        println!(
-            "Got {} words; completing {} missing word(s) from the {}-word BIP-39 list.",
-            words.len(),
-            missing,
-            wordlist.len()
-        );
-    }
-
-    let total = candidates::total_candidates(words.len(), wordlist.len(), missing);
+    let (total, pool) = search_plan(words.len(), wordlist.len())?;
     println!(
         "Searching {} candidates (streamed, not held in memory)...",
         format_number(total)
@@ -256,7 +240,7 @@ fn search_permutations_parallel(
     // is collected up front, so memory stays flat regardless of how many
     // candidates exist.
     let known_idx = known_indices(words, wordlist, &language)?;
-    let candidates = candidates::stream(known_idx, wordlist.len()).map(move |idx| {
+    let candidates = index_stream(known_idx, wordlist.len(), pool).map(move |idx| {
         let mut phrase = String::new();
         for (n, i) in idx.into_iter().enumerate() {
             if n > 0 {
@@ -302,9 +286,9 @@ fn search_permutations_parallel(
 
         let child_priv = child_xprv.private_key;
         let child_pub = PublicKey::new(child_priv.public_key(&secp));
-        let addr: Address<NetworkChecked> = Address::p2pkh(&child_pub, Network::Bitcoin);
+        let payload = config::derived_payload(&child_pub, addr_kind);
 
-        if addr.to_string() == target_str {
+        if payload == target_hash {
             found.store(true, Ordering::SeqCst);
             found_index.store(i, Ordering::SeqCst);
             let mut fp = found_phrase.lock().unwrap();
@@ -316,16 +300,79 @@ fn search_permutations_parallel(
         let fp = found_phrase.lock().unwrap();
         let idx = found_index.load(Ordering::SeqCst);
         println!("Found matching mnemonic: {}", *fp);
-        if missing > 0 {
-            let recovered = recovered_words(words, &fp);
-            println!("Recovered missing word(s): {}", recovered.join(" "));
-        }
+        report_word_diff(words, &fp, pool);
         println!("Candidate index (0-based): {}", idx);
         println!("Derived address: {}", target_str);
         Ok(true)
     } else {
         Ok(false)
     }
+}
+
+/// `pool` is the more-than-12 mode: every ordered 12-word selection. Otherwise
+/// the 10-12 mode fills the gaps from the wordlist.
+fn search_plan(word_count: usize, wordlist_len: usize) -> Result<(usize, bool)> {
+    if word_count > 12 {
+        let total = candidates::total_ordered_selections(word_count, 12).context(
+            "too many candidate words; the number of 12-word selections does not fit in a counter",
+        )?;
+        println!(
+            "Got {} candidate words; trying every ordered selection of 12 ({} left out of each phrase).",
+            word_count,
+            word_count - 12
+        );
+        Ok((total, true))
+    } else {
+        let missing = 12 - word_count;
+        if missing > 0 {
+            println!(
+                "Got {} words; completing {} missing word(s) from the {}-word BIP-39 list.",
+                word_count, missing, wordlist_len
+            );
+        }
+        Ok((
+            candidates::total_candidates(word_count, wordlist_len, missing),
+            false,
+        ))
+    }
+}
+
+fn index_stream(
+    known_idx: Vec<u16>,
+    wordlist_len: usize,
+    pool: bool,
+) -> Box<dyn Iterator<Item = [u16; 12]> + Send> {
+    if pool {
+        Box::new(candidates::stream_pool(known_idx))
+    } else {
+        Box::new(candidates::stream(known_idx, wordlist_len))
+    }
+}
+
+fn report_word_diff(words: &[String], phrase: &str, pool: bool) {
+    if pool {
+        let unused = words_left_out(words, phrase);
+        if !unused.is_empty() {
+            println!("Unused word(s): {}", unused.join(" "));
+        }
+    } else if words.len() < 12 {
+        let recovered = recovered_words(words, phrase);
+        println!("Recovered missing word(s): {}", recovered.join(" "));
+    }
+}
+
+/// Words from `pool` that do not appear in `phrase`, as a multiset difference.
+fn words_left_out(pool: &[String], phrase: &str) -> Vec<String> {
+    let mut used: Vec<String> = phrase.split_whitespace().map(str::to_string).collect();
+    let mut unused = Vec::new();
+    for word in pool {
+        if let Some(pos) = used.iter().position(|got| got == word) {
+            used.remove(pos);
+        } else {
+            unused.push(word.clone());
+        }
+    }
+    unused
 }
 
 /// Maps each supplied word to its BIP-39 index. Both searches consume the same

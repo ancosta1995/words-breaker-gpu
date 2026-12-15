@@ -1,8 +1,9 @@
 //! Index-based candidate streaming for the GPU and CPU searches.
 //!
-//! Yields fixed `[u16; 12]` arrays of BIP-39 word indices. Known words are
-//! permuted; each missing word is written once into every combination of open
-//! positions. Two missing words used to be inserted in both orders, which
+//! Yields fixed `[u16; 12]` arrays of BIP-39 word indices. With 10-12 known
+//! words, each missing word is written once into every combination of open
+//! positions. With more than 12 words, [`stream_pool`] yields every ordered
+//! selection of 12. Two missing words used to be inserted in both orders, which
 //! emitted every finished phrase twice.
 
 use itertools::Itertools;
@@ -17,6 +18,36 @@ pub fn stream(known: Vec<u16>, wordlist_len: usize) -> impl Iterator<Item = [u16
         a.copy_from_slice(&v);
         a
     })
+}
+
+/// Ordered selections of `take` words from a pool of `pool_len`.
+///
+/// This is `P(pool_len, take) = pool_len! / (pool_len - take)!`: every way to
+/// choose `take` entries and arrange them. `None` when that product does not
+/// fit in `usize`. A repeated word in the pool is a separate entry, so a phrase
+/// can use it more than once.
+pub fn total_ordered_selections(pool_len: usize, take: usize) -> Option<usize> {
+    if take > pool_len {
+        return None;
+    }
+    let mut count = 1usize;
+    for i in 0..take {
+        count = count.checked_mul(pool_len - i)?;
+    }
+    Some(count)
+}
+
+/// Every ordered 12-word selection from `words`, which has more than 12 entries.
+pub fn stream_pool(words: Vec<u16>) -> impl Iterator<Item = [u16; 12]> + Send {
+    ordered_selections(words, 12).map(|v| {
+        let mut a = [0u16; 12];
+        a.copy_from_slice(&v);
+        a
+    })
+}
+
+fn ordered_selections(words: Vec<u16>, take: usize) -> impl Iterator<Item = Vec<u16>> + Send {
+    words.into_iter().permutations(take)
 }
 
 /// How many candidates [`stream`] yields for `known_len` known words and
@@ -286,5 +317,27 @@ mod tests {
             .collect();
         let from_stream: Vec<[u16; 12]> = stream(known, 2).take(100).collect();
         assert_eq!(from_slots, from_stream);
+    }
+
+    #[test]
+    fn pool_selections_cover_each_order_once() {
+        let words: Vec<u16> = vec![10, 20, 30, 40, 50];
+        let got: Vec<Vec<u16>> = ordered_selections(words.clone(), 3).collect();
+        assert_eq!(got.len(), 60);
+        assert_eq!(got.len(), total_ordered_selections(5, 3).unwrap());
+        assert_eq!(got.iter().cloned().collect::<HashSet<_>>().len(), 60);
+        for seq in &got {
+            assert_eq!(seq.len(), 3);
+            assert_eq!(seq.iter().collect::<HashSet<_>>().len(), 3);
+            assert!(seq.iter().all(|w| words.contains(w)));
+        }
+    }
+
+    #[test]
+    fn twelve_word_pool_totals_match_the_factorial_growth() {
+        assert_eq!(total_ordered_selections(12, 12), Some(479_001_600));
+        assert_eq!(total_ordered_selections(13, 12), Some(13 * 479_001_600));
+        assert_eq!(total_ordered_selections(11, 12), None);
+        assert_eq!(total_ordered_selections(80, 12), None);
     }
 }

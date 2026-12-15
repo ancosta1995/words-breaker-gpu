@@ -1,0 +1,46 @@
+# Copie este arquivo para words-breaker.toml, preencha, e rode:
+#
+#   ./target/release/words-breaker words-breaker.toml
+#
+# Sem argumentos, o programa também lê ./words-breaker.toml se o arquivo existir.
+# words-breaker.toml fica de fora do git para a frase não ser commitada.
+
+# Endereço que as palavras devem gerar no caminho abaixo.
+# Legado começa com 1, SegWit nativo com bc1q, SegWit aninhado (BIP49) com 3.
+address = ""
+
+# Caminho BIP32. O apóstrofo marca nível hardened.
+# m/44'/0'/0'/0/0   legado, conta 0, primeiro recebimento
+# m/49'/0'/0'/0/0   SegWit aninhado
+# m/84'/0'/0'/0/0   SegWit nativo
+# m/44'/0'/0'/0/1   segundo endereço de recebimento
+path = "m/44'/0'/0'/0/0"
+
+# english, portuguese, spanish, french, italian, czech, korean, japanese,
+# chinese-simplified, chinese-traditional
+language = "portuguese"
+
+# Dois modos:
+#   10 a 12 palavras: as que faltam são buscadas na wordlist inteira.
+#   Mais de 12: cada frase usa 12 palavras deste conjunto; as outras ficam de fora.
+# Também pode ser uma frase só: words = "palavra1 palavra2 ..."
+words = [
+  "palavra1",
+  "palavra2",
+  "palavra3",
+  "palavra4",
+  "palavra5",
+  "palavra6",
+  "palavra7",
+  "palavra8",
+  "palavra9",
+  "palavra10",
+  "palavra11",
+  "palavra12",
+]
+
+# true força a busca na CPU. Sem GPU disponível, a CPU entra sozinha.
+cpu = false
+
+# Threads da CPU. 0 usa todos os núcleos.
+threads = 0

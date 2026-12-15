@@ -838,8 +838,12 @@ __device__ void scalar_add_modn(const u64 a[4], const u64 b[4], u64 r[4]) {
 }
 
 // ===========================================================================
-// BIP32 derivation of the fixed path m/44'/0'/0'/0/0, ending in the P2PKH
-// hash160 of the resulting public key.
+// BIP32 derivation along a caller-supplied path, ending in the 20-byte payload
+// of the target address.
+//
+// `path[i]` is a BIP32 child number with the hardened bit (0x80000000) set
+// when that level is hardened. `addr_kind` 0 keeps HASH160(compressed pubkey).
+// `addr_kind` 1 wraps that hash in the BIP49 redeem script and hashes again.
 // ===========================================================================
 
 __device__ void limbs_to_be32(const u64 k[4], u8* out) {
@@ -876,25 +880,32 @@ __device__ void bip32_ckd_priv(u8 key[32], u8 cc[32], u32 index) {
     for (int i = 0; i < 32; i++) cc[i] = I[32 + i];
 }
 
-// seed[64] -> P2PKH hash160[20] for m/44'/0'/0'/0/0.
+// seed[64] -> 20-byte address payload along `path`.
 // __noinline__ required — see the note on pbkdf2_hmac_sha512_64.
-__device__ __noinline__ void seed_to_hash160(const u8 seed[64], u8 hash160[20]) {
+__device__ __noinline__ void seed_to_hash160(
+    const u8 seed[64], const u32* path, u32 path_len, u32 addr_kind, u8 hash160[20]) {
     u8 I[64];
     hmac_sha512((const u8*)"Bitcoin seed", 12, seed, 64, I);
     u8 key[32], cc[32];
     for (int i = 0; i < 32; i++) { key[i] = I[i]; cc[i] = I[32 + i]; }
 
-    const u32 H = 0x80000000u;
-    bip32_ckd_priv(key, cc, H + 44);
-    bip32_ckd_priv(key, cc, H + 0);
-    bip32_ckd_priv(key, cc, H + 0);
-    bip32_ckd_priv(key, cc, 0);
-    bip32_ckd_priv(key, cc, 0);
+    for (u32 level = 0; level < path_len; level++) {
+        bip32_ckd_priv(key, cc, path[level]);
+    }
 
     u64 k[4]; be32_to_limbs(key, k);
     u8 pub[33]; pubkey_compressed(k, pub);
     u8 sha[32]; sha256(pub, 33, sha);
     ripemd160(sha, 32, hash160);
+    if (addr_kind == 1) {
+        // BIP49 redeem script: OP_0 PUSH20 <pubkey hash160>, then HASH160 again.
+        u8 redeem[22];
+        redeem[0] = 0x00;
+        redeem[1] = 0x14;
+        for (int i = 0; i < 20; i++) redeem[2 + i] = hash160[i];
+        sha256(redeem, 22, sha);
+        ripemd160(sha, 32, hash160);
+    }
 }
 
 // ===========================================================================
@@ -942,6 +953,7 @@ void k_filter(const unsigned short* cand, u32 n, u32* survivors, u32* counter) {
 extern "C" __global__
 void k_pipeline(const unsigned short* cand, const u32* survivors, u32 count,
                 const u8* wordlist, const u8* word_lens, u32 word_stride,
+                const u32* path, u32 path_len, u32 addr_kind,
                 const u8* target_h160,
                 unsigned int* found_flag, unsigned int* found_idx) {
     u32 t = blockIdx.x * blockDim.x + threadIdx.x;
@@ -967,7 +979,7 @@ void k_pipeline(const unsigned short* cand, const u32* survivors, u32 count,
     pbkdf2_hmac_sha512_64(msg, mlen, salt, 8, 2048, seed);
 
     u8 h160[20];
-    seed_to_hash160(seed, h160);
+    seed_to_hash160(seed, path, path_len, addr_kind, h160);
 
     int eq = 1;
     for (int j = 0; j < 20; j++) if (h160[j] != target_h160[j]) { eq = 0; break; }
@@ -1044,12 +1056,13 @@ void k_fe_mul(const u8* a, const u8* b, u8* out, u32 n) {
         for (int k = 0; k < 8; k++) o[j*8 + k] = (u8)(fr.n[3-j] >> (56 - k*8));
 }
 
-// One 64-byte seed in -> 20-byte P2PKH hash160 (m/44'/0'/0'/0/0) out.
+// One 64-byte seed in -> 20-byte address payload along `path`.
 extern "C" __global__
-void k_seed_to_hash160(const u8* seeds, u8* out, u32 n) {
+void k_seed_to_hash160(const u8* seeds, const u32* path, u32 path_len, u32 addr_kind,
+                       u8* out, u32 n) {
     u32 i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    seed_to_hash160(seeds + (u64)i*64, out + (u64)i*20);
+    seed_to_hash160(seeds + (u64)i*64, path, path_len, addr_kind, out + (u64)i*20);
 }
 
 // a^{-1} mod p, 32-byte big-endian. Debug helper.
